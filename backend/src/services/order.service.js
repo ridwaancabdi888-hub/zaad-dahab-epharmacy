@@ -7,6 +7,7 @@ const couponService = require('./coupon.service');
 const paymentGateway = require('./paymentGateway.service');
 const notificationService = require('./notification.service');
 const ApiError = require('../utils/ApiError');
+const logger = require('../config/logger');
 const generateOrderNumber = require('../utils/generateOrderNumber');
 const { parsePagination, buildMeta } = require('../utils/pagination');
 
@@ -19,6 +20,8 @@ const MANUAL_TRANSITIONS = {
   confirmed: ['preparing', 'cancelled'],
   preparing: ['cancelled'],
 };
+
+const CANCELLABLE_STATUSES = ['pending', 'confirmed', 'preparing'];
 
 async function createUniqueOrderNumber() {
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -93,6 +96,17 @@ async function priceCart(userId, couponCode) {
   return { items, subtotal, deliveryFee, tax, discount, total, prescriptionRequired, coupon };
 }
 
+/** Puts the given order/cart items' quantities back on the shelf. */
+async function restoreStock(items) {
+  await Promise.all(
+    items.map((item) =>
+      item.medicine
+        ? Medicine.updateOne({ _id: item.medicine }, { $inc: { stock: item.quantity } })
+        : Promise.resolve(),
+    ),
+  );
+}
+
 /**
  * Decrements stock for every priced item, but atomically and
  * conditionally per item (`stock: { $gte: quantity }` in the same
@@ -116,9 +130,7 @@ async function decrementStockAtomically(items) {
       { $inc: { stock: -item.quantity } },
     );
     if (!updated) {
-      await Promise.all(
-        applied.map((a) => Medicine.updateOne({ _id: a.medicine }, { $inc: { stock: a.quantity } })),
-      );
+      await restoreStock(applied);
       throw ApiError.badRequest(
         `${item.name} no longer has enough stock available. Please update your cart and try again.`,
       );
@@ -159,57 +171,94 @@ async function checkout(
 
   await decrementStockAtomically(priced.items);
 
-  const orderNumber = await createUniqueOrderNumber();
+  // Everything after the stock decrement is compensated on failure, so a
+  // checkout that fails part-way (coupon used up by a concurrent order, a
+  // gateway or database error) never leaves stock deducted, a coupon use
+  // consumed, or a half-created order with no payment/delivery behind it.
+  const created = { couponRedeemed: false, order: null, payment: null, delivery: null };
+  try {
+    if (priced.coupon) {
+      await couponService.redeem(priced.coupon._id);
+      created.couponRedeemed = true;
+    }
 
-  const order = await Order.create({
-    orderNumber,
-    user: userId,
-    items: priced.items,
-    subtotal: priced.subtotal,
-    deliveryFee: priced.deliveryFee,
-    tax: priced.tax,
-    discount: priced.discount,
-    couponCode: priced.coupon?.code ?? null,
-    total: priced.total,
-    deliveryAddress,
-    paymentMethod,
-    prescriptionRequired: priced.prescriptionRequired,
-    prescriptionImage: prescriptionImage || '',
-  });
+    const orderNumber = await createUniqueOrderNumber();
 
-  if (priced.coupon) {
-    await couponService.redeem(priced.coupon._id);
+    created.order = await Order.create({
+      orderNumber,
+      user: userId,
+      items: priced.items,
+      subtotal: priced.subtotal,
+      deliveryFee: priced.deliveryFee,
+      tax: priced.tax,
+      discount: priced.discount,
+      couponCode: priced.coupon?.code ?? null,
+      total: priced.total,
+      deliveryAddress,
+      paymentMethod,
+      prescriptionRequired: priced.prescriptionRequired,
+      prescriptionImage: prescriptionImage || '',
+    });
+    const { order } = created;
+
+    const gateway = paymentGateway.getGateway(paymentMethod);
+    const gatewayResult = await gateway.initiate({
+      amount: priced.total,
+      currency: 'USD',
+      reference: order.orderNumber,
+      payerPhone,
+    });
+
+    created.payment = await Payment.create({
+      order: order._id,
+      user: userId,
+      method: paymentMethod,
+      amount: priced.total,
+      status: gatewayResult.status,
+      providerReference: gatewayResult.providerReference,
+      payerPhone: payerPhone || '',
+      rawResponse: gatewayResult.rawResponse,
+      attemptHistory: [
+        { providerReference: gatewayResult.providerReference, status: gatewayResult.status },
+      ],
+    });
+
+    created.delivery = await Delivery.create({
+      order: order._id,
+      address: deliveryAddress,
+    });
+  } catch (err) {
+    await rollbackCheckout(priced, created);
+    throw err;
   }
-
-  const gateway = paymentGateway.getGateway(paymentMethod);
-  const gatewayResult = await gateway.initiate({
-    amount: priced.total,
-    currency: 'USD',
-    reference: order.orderNumber,
-    payerPhone,
-  });
-
-  const payment = await Payment.create({
-    order: order._id,
-    user: userId,
-    method: paymentMethod,
-    amount: priced.total,
-    status: gatewayResult.status,
-    providerReference: gatewayResult.providerReference,
-    payerPhone: payerPhone || '',
-    rawResponse: gatewayResult.rawResponse,
-    attemptHistory: [{ providerReference: gatewayResult.providerReference, status: gatewayResult.status }],
-  });
-
-  const delivery = await Delivery.create({
-    order: order._id,
-    address: deliveryAddress,
-  });
 
   cart.items = [];
   await cart.save();
 
-  return { order, payment, delivery };
+  return { order: created.order, payment: created.payment, delivery: created.delivery };
+}
+
+/**
+ * Undoes the side effects of a checkout that failed after stock was
+ * decremented. Each step is attempted independently and logged on
+ * failure, so one failed cleanup step doesn't skip the others or mask
+ * the original checkout error.
+ */
+async function rollbackCheckout(priced, created) {
+  const steps = [];
+  if (created.delivery) steps.push(() => Delivery.deleteOne({ _id: created.delivery._id }));
+  if (created.payment) steps.push(() => Payment.deleteOne({ _id: created.payment._id }));
+  if (created.order) steps.push(() => Order.deleteOne({ _id: created.order._id }));
+  steps.push(() => restoreStock(priced.items));
+  if (created.couponRedeemed) steps.push(() => couponService.release(priced.coupon.code));
+
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (cleanupErr) {
+      logger.error('Failed to roll back part of a failed checkout', { error: cleanupErr });
+    }
+  }
 }
 
 /**
@@ -276,10 +325,18 @@ async function updateStatus(id, targetStatus, actingUser) {
     return cancel(id, actingUser);
   }
 
-  order.status = targetStatus;
-  order.statusHistory.push({ status: targetStatus });
-  await order.save();
-  return order;
+  // Conditional on the status the transition was validated against, so a
+  // concurrent cancellation (which has already restocked the items) can't
+  // be overwritten by a stale "confirmed"/"preparing" save.
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id, status: order.status },
+    { $set: { status: targetStatus }, $push: { statusHistory: { status: targetStatus } } },
+    { returnDocument: 'after' },
+  );
+  if (!updated) {
+    throw ApiError.conflict('This order was updated by someone else. Refresh and try again.');
+  }
+  return updated;
 }
 
 async function cancel(id, actingUser) {
@@ -290,39 +347,51 @@ async function cancel(id, actingUser) {
   if (!userCanAccessOrder(order, actingUser)) {
     throw ApiError.forbidden('You do not have permission to cancel this order');
   }
-  if (!['pending', 'confirmed', 'preparing'].includes(order.status)) {
+  if (!CANCELLABLE_STATUSES.includes(order.status)) {
     throw ApiError.badRequest(`Order in status "${order.status}" can no longer be cancelled`);
   }
 
-  await Promise.all(
-    order.items.map((item) =>
-      item.medicine
-        ? Medicine.findByIdAndUpdate(item.medicine, { $inc: { stock: item.quantity } })
-        : Promise.resolve(),
-    ),
+  // Claim the cancellation atomically before restocking. With a plain
+  // read-then-save, two cancel requests arriving together (a double tap,
+  // or the customer and a pharmacist at the same time) both passed the
+  // status check above and both put the items back, inflating stock.
+  const cancelledAt = new Date();
+  const cancelled = await Order.findOneAndUpdate(
+    { _id: order._id, status: { $in: CANCELLABLE_STATUSES } },
+    {
+      $set: { status: 'cancelled', cancelledAt },
+      $push: { statusHistory: { status: 'cancelled', at: cancelledAt } },
+    },
+    { returnDocument: 'after' },
   );
+  if (!cancelled) {
+    const current = await Order.findById(order._id).select('status');
+    throw ApiError.badRequest(
+      `Order in status "${current?.status ?? order.status}" can no longer be cancelled`,
+    );
+  }
 
-  order.status = 'cancelled';
-  order.cancelledAt = new Date();
-  order.statusHistory.push({ status: 'cancelled' });
-  await order.save();
+  await restoreStock(cancelled.items);
+  // A cancelled order didn't really use its coupon, so give the use back
+  // (otherwise a single-use coupon is lost for good if the order is cancelled).
+  await couponService.release(cancelled.couponCode);
 
-  const payment = await Payment.findOne({ order: order._id });
+  const payment = await Payment.findOne({ order: cancelled._id });
   if (payment) {
     payment.status = payment.status === 'completed' ? 'refunded' : 'cancelled';
     await payment.save();
   }
 
-  const delivery = await Delivery.findOne({ order: order._id });
+  const delivery = await Delivery.findOne({ order: cancelled._id });
   if (delivery && delivery.status !== 'delivered') {
     delivery.status = 'cancelled';
     delivery.statusHistory.push({ status: 'cancelled' });
     await delivery.save();
   }
 
-  await notificationService.notifyOrderCancelled(order);
+  await notificationService.notifyOrderCancelled(cancelled);
 
-  return order;
+  return cancelled;
 }
 
 async function markDelivered(orderId) {
@@ -336,12 +405,15 @@ async function markDelivered(orderId) {
 }
 
 async function markOutForDelivery(orderId) {
-  const order = await Order.findById(orderId);
-  if (!order || ['delivered', 'cancelled'].includes(order.status)) return order;
-  order.status = 'out_for_delivery';
-  order.statusHistory.push({ status: 'out_for_delivery' });
-  await order.save();
-  return order;
+  const updated = await Order.findOneAndUpdate(
+    { _id: orderId, status: { $nin: ['out_for_delivery', 'delivered', 'cancelled'] } },
+    {
+      $set: { status: 'out_for_delivery' },
+      $push: { statusHistory: { status: 'out_for_delivery' } },
+    },
+    { returnDocument: 'after' },
+  );
+  return updated || Order.findById(orderId);
 }
 
 /**
@@ -355,12 +427,14 @@ async function markOutForDelivery(orderId) {
  * out_for_delivery, delivered, cancelled are all left alone).
  */
 async function markPreparing(orderId) {
-  const order = await Order.findById(orderId);
-  if (!order || !['pending', 'confirmed'].includes(order.status)) return order;
-  order.status = 'preparing';
-  order.statusHistory.push({ status: 'preparing' });
-  await order.save();
-  return order;
+  // Conditional update, so an order cancelled at the same moment a rider
+  // is assigned stays cancelled instead of being revived as "preparing".
+  const updated = await Order.findOneAndUpdate(
+    { _id: orderId, status: { $in: ['pending', 'confirmed'] } },
+    { $set: { status: 'preparing' }, $push: { statusHistory: { status: 'preparing' } } },
+    { returnDocument: 'after' },
+  );
+  return updated || Order.findById(orderId);
 }
 
 module.exports = {

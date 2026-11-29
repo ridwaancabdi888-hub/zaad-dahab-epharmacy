@@ -81,8 +81,49 @@ async function validate(code, subtotal) {
   return { coupon, discount: computeDiscount(coupon, subtotal) };
 }
 
+/**
+ * Consumes one use of a coupon, atomically. `validate` only reads
+ * `usedCount`, so two checkouts racing for the last use of a coupon would
+ * both pass it; the usage-limit check is therefore repeated inside the
+ * same conditional `updateOne` that increments the counter, and the
+ * loser gets the same 400 as if the limit had already been reached.
+ */
 async function redeem(couponId) {
-  await Coupon.updateOne({ _id: couponId }, { $inc: { usedCount: 1 } });
+  const result = await Coupon.updateOne(
+    {
+      _id: couponId,
+      isActive: true,
+      $or: [{ usageLimit: null }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }],
+    },
+    { $inc: { usedCount: 1 } },
+  );
+  if (result.modifiedCount !== 1) {
+    throw ApiError.badRequest('This coupon has reached its usage limit');
+  }
 }
 
-module.exports = { create, list, getById, update, remove, validate, redeem, computeDiscount };
+/**
+ * Gives back one use of a coupon (an order that used it was cancelled or
+ * never completed). Looked up by code because orders only store the code;
+ * never takes `usedCount` below zero, and is a no-op if the coupon has
+ * since been deleted.
+ */
+async function release(code) {
+  if (!code) return;
+  await Coupon.updateOne(
+    { code: String(code).trim().toUpperCase(), usedCount: { $gt: 0 } },
+    { $inc: { usedCount: -1 } },
+  );
+}
+
+module.exports = {
+  create,
+  list,
+  getById,
+  update,
+  remove,
+  validate,
+  redeem,
+  release,
+  computeDiscount,
+};
