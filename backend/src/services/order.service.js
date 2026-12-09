@@ -437,6 +437,22 @@ async function markPreparing(orderId) {
   return updated || Order.findById(orderId);
 }
 
+/**
+ * Used when the rider gives up an in-flight delivery (see
+ * `delivery.service.js#releaseDelivery`): the order is no longer on its
+ * way, so it goes back to "preparing", where staff can assign a new rider
+ * or cancel it. Conditional, so a delivered or cancelled order is never
+ * revived; an order that never left "preparing" is left as it is.
+ */
+async function returnToPreparing(orderId) {
+  const updated = await Order.findOneAndUpdate(
+    { _id: orderId, status: 'out_for_delivery' },
+    { $set: { status: 'preparing' }, $push: { statusHistory: { status: 'preparing' } } },
+    { returnDocument: 'after' },
+  );
+  return updated || Order.findById(orderId);
+}
+
 module.exports = {
   quote,
   checkout,
@@ -447,5 +463,6 @@ module.exports = {
   markDelivered,
   markOutForDelivery,
   markPreparing,
+  returnToPreparing,
   userCanAccessOrder,
 };

@@ -45,8 +45,20 @@ const ORDER_POPULATE = {
 };
 const FULL_POPULATE = [RIDER_POPULATE, ORDER_POPULATE];
 
+/**
+ * Status changes allowed through `PATCH /deliveries/:id/status`. A
+ * `pending` delivery has no rider yet: it only moves on through
+ * `assignRider` (which also records who is delivering it), and the way to
+ * call off a delivery that hasn't started is to cancel the order, which
+ * cascades to the delivery.
+ *
+ * `cancelled` here means the rider (or an admin) is giving up an in-flight
+ * delivery, e.g. the rider can't reach the customer or their bike broke
+ * down. The order itself is still wanted, so the delivery is handed back
+ * for a new rider instead of being closed for good (see `releaseDelivery`).
+ */
 const RIDER_TRANSITIONS = {
-  pending: ['assigned', 'cancelled'],
+  pending: [],
   assigned: ['picked_up', 'cancelled'],
   picked_up: ['in_transit', 'cancelled'],
   in_transit: ['delivered', 'cancelled'],
@@ -160,11 +172,20 @@ async function updateStatus(id, targetStatus, actingUser) {
     throw ApiError.forbidden('You do not have permission to update this delivery');
   }
 
+  if (delivery.status === 'pending') {
+    throw ApiError.badRequest(
+      'This delivery has no rider yet. Assign a rider, or cancel the order to call it off.',
+    );
+  }
   const allowed = RIDER_TRANSITIONS[delivery.status] || [];
   if (!allowed.includes(targetStatus)) {
     throw ApiError.badRequest(
       `Cannot transition delivery from "${delivery.status}" to "${targetStatus}"`,
     );
+  }
+
+  if (targetStatus === 'cancelled') {
+    return releaseDelivery(delivery);
   }
 
   delivery.status = targetStatus;
@@ -195,6 +216,59 @@ async function updateStatus(id, targetStatus, actingUser) {
   await notificationService.notifyDeliveryStatus(delivery.order, delivery, targetStatus);
 
   return delivery;
+}
+
+/**
+ * A rider (or admin) cancelling an in-flight delivery used to close the
+ * delivery for good while leaving its order untouched: the order stayed
+ * "out_for_delivery" (or "preparing") forever, with its stock still
+ * deducted and its payment still pending. It could not be cancelled
+ * (only pending/confirmed/preparing orders can) and no new rider could be
+ * assigned (cancelled deliveries are rejected by `assignRider`).
+ *
+ * Instead the delivery goes back to `pending` with no rider, so staff can
+ * assign another rider from the order screen, and an order that was
+ * already out for delivery goes back to `preparing`, so staff can also
+ * cancel it (restock, refund) if it can't be delivered at all. The
+ * rider's cancellation stays in the status history.
+ *
+ * Done as one conditional update on the status and rider the request was
+ * checked against, so a stale cancel can't wipe out a new rider that was
+ * assigned (or a status change made) in the meantime.
+ */
+async function releaseDelivery(delivery) {
+  const releasedAt = new Date();
+  const released = await Delivery.findOneAndUpdate(
+    { _id: delivery._id, status: delivery.status, rider: delivery.rider },
+    {
+      $set: {
+        status: 'pending',
+        rider: null,
+        currentLocation: { lat: null, lng: null, updatedAt: null },
+        estimatedDeliveryStart: null,
+        estimatedDeliveryEnd: null,
+      },
+      $push: {
+        statusHistory: {
+          $each: [
+            { status: 'cancelled', at: releasedAt },
+            { status: 'pending', at: releasedAt },
+          ],
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!released) {
+    throw ApiError.conflict('This delivery was updated by someone else. Refresh and try again.');
+  }
+
+  await orderService.returnToPreparing(released.order);
+  await released.populate(FULL_POPULATE);
+
+  await notificationService.notifyDeliveryStatus(released.order, released, 'released');
+
+  return released;
 }
 
 async function updateLocation(id, { lat, lng }, actingUser) {

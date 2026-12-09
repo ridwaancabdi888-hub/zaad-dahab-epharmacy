@@ -30,6 +30,11 @@ const DELIVERY_STATUS_MESSAGES = {
     title: 'Delivery cancelled',
     message: `Delivery for order #${orderNumber} was cancelled.`,
   }),
+  // The rider gave up the delivery but the order is still going ahead.
+  released: (orderNumber) => ({
+    title: 'Finding a new rider',
+    message: `Your rider couldn't complete the delivery for order #${orderNumber}. We'll assign a new rider soon.`,
+  }),
 };
 
 async function notifyDeliveryStatus(order, delivery, status) {
