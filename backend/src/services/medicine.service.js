@@ -3,6 +3,22 @@ const Category = require('../models/Category');
 const Pharmacy = require('../models/Pharmacy');
 const ApiError = require('../utils/ApiError');
 const { parsePagination, buildMeta } = require('../utils/pagination');
+const pickFields = require('../utils/pickFields');
+
+const EDITABLE_FIELDS = [
+  'name',
+  'description',
+  'category',
+  'manufacturer',
+  'images',
+  'unit',
+  'price',
+  'discountPrice',
+  'stock',
+  'requiresPrescription',
+  'tags',
+  'isActive',
+];
 
 async function resolvePharmacyForActor(payload, actingUser) {
   if (actingUser.role === 'admin') {
@@ -32,7 +48,7 @@ async function create(payload, actingUser) {
     throw ApiError.badRequest('Category not found');
   }
 
-  return Medicine.create({ ...payload, pharmacy: pharmacyId });
+  return Medicine.create({ ...pickFields(payload, EDITABLE_FIELDS), pharmacy: pharmacyId });
 }
 
 async function list(query) {
@@ -98,7 +114,20 @@ async function update(id, payload, actingUser) {
     }
   }
 
-  Object.assign(medicine, payload);
+  Object.assign(medicine, pickFields(payload, EDITABLE_FIELDS));
+
+  // Only an admin can move a medicine to another pharmacy (the admin panel's
+  // edit form does this). For a pharmacist the field is ignored: ownership is
+  // checked against the current pharmacy, so honouring it would let them
+  // place products in a pharmacy they don't manage.
+  if (actingUser.role === 'admin' && payload.pharmacy) {
+    const pharmacy = await Pharmacy.findById(payload.pharmacy);
+    if (!pharmacy) {
+      throw ApiError.badRequest('Pharmacy not found');
+    }
+    medicine.pharmacy = pharmacy._id;
+  }
+
   await medicine.save();
   return medicine;
 }

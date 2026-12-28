@@ -106,4 +106,67 @@ describe('Medicine API', () => {
 
     expect(res.status).toBe(400);
   });
+
+  it('does not let a pharmacist move a medicine into another pharmacy', async () => {
+    const admin = await registerUser({ role: 'admin' });
+    const pharmacistA = await registerUser({ role: 'pharmacist' });
+    const pharmacistB = await registerUser({ role: 'pharmacist' });
+    const pharmacyA = await createPharmacy(pharmacistA.accessToken);
+    const pharmacyB = await createPharmacy(pharmacistB.accessToken);
+    const category = await createCategory(admin.accessToken);
+    const medicine = await createMedicine(pharmacistA.accessToken, category._id);
+
+    const res = await request(app)
+      .patch(`/api/v1/medicines/${medicine._id}`)
+      .set('Authorization', `Bearer ${pharmacistA.accessToken}`)
+      .send({ pharmacy: pharmacyB._id, stock: 7 });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.pharmacy).toBe(pharmacyA._id);
+    expect(res.body.data.stock).toBe(7);
+  });
+
+  it('lets an admin move a medicine, but only to a pharmacy that exists', async () => {
+    const admin = await registerUser({ role: 'admin' });
+    const pharmacistA = await registerUser({ role: 'pharmacist' });
+    const pharmacistB = await registerUser({ role: 'pharmacist' });
+    await createPharmacy(pharmacistA.accessToken);
+    const pharmacyB = await createPharmacy(pharmacistB.accessToken);
+    const category = await createCategory(admin.accessToken);
+    const medicine = await createMedicine(pharmacistA.accessToken, category._id);
+    const move = (pharmacy) =>
+      request(app)
+        .patch(`/api/v1/medicines/${medicine._id}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ pharmacy });
+
+    const moved = await move(pharmacyB._id);
+    expect(moved.status).toBe(200);
+    expect(moved.body.data.pharmacy).toBe(pharmacyB._id);
+
+    expect((await move('64b000000000000000000000')).status).toBe(400);
+    expect((await move('not-an-id')).status).toBe(400);
+  });
+
+  it('still sets and clears the discount price and other optional fields on update', async () => {
+    const admin = await registerUser({ role: 'admin' });
+    const pharmacist = await registerUser({ role: 'pharmacist' });
+    await createPharmacy(pharmacist.accessToken);
+    const category = await createCategory(admin.accessToken);
+    const medicine = await createMedicine(pharmacist.accessToken, category._id, { price: 10 });
+    const patch = (body) =>
+      request(app)
+        .patch(`/api/v1/medicines/${medicine._id}`)
+        .set('Authorization', `Bearer ${pharmacist.accessToken}`)
+        .send(body);
+
+    const discounted = await patch({ discountPrice: 8, description: 'On offer' });
+    expect(discounted.body.data.discountPrice).toBe(8);
+    expect(discounted.body.data.description).toBe('On offer');
+
+    const cleared = await patch({ discountPrice: null, description: '' });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.data.discountPrice).toBeNull();
+    expect(cleared.body.data.description).toBe('');
+  });
 });

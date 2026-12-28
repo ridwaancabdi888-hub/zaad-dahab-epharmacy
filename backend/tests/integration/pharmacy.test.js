@@ -116,6 +116,68 @@ describe('Pharmacy API', () => {
     expect(res.body.data.description).toBe('Updated');
   });
 
+  it('does not let a pharmacist register a pre-verified or pre-rated pharmacy', async () => {
+    const pharmacist = await registerUser({ role: 'pharmacist' });
+
+    const res = await request(app)
+      .post('/api/v1/pharmacies')
+      .set('Authorization', `Bearer ${pharmacist.accessToken}`)
+      .send({
+        name: 'Self Verified',
+        phone: '+252611111113',
+        licenseNumber: `LIC-${Date.now()}-self`,
+        address: { street: '3 Main St', city: 'Hargeisa' },
+        isVerified: true,
+        ratingAverage: 5,
+        ratingCount: 999,
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.isVerified).toBe(false);
+    expect(res.body.data.ratingAverage).toBe(0);
+    expect(res.body.data.ratingCount).toBe(0);
+
+    const publicList = await request(app).get('/api/v1/pharmacies');
+    expect(publicList.body.data.some((p) => p._id === res.body.data._id)).toBe(false);
+  });
+
+  it('ignores owner and rating changes from a non-admin owner', async () => {
+    const pharmacist = await registerUser({ role: 'pharmacist' });
+    const other = await registerUser({ role: 'pharmacist' });
+    const pharmacy = await createPharmacy(pharmacist.accessToken);
+
+    const res = await request(app)
+      .patch(`/api/v1/pharmacies/${pharmacy._id}`)
+      .set('Authorization', `Bearer ${pharmacist.accessToken}`)
+      .send({ owner: other.user._id, ratingAverage: 5, phone: '+252611999999' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.owner).toBe(pharmacist.user._id);
+    expect(res.body.data.ratingAverage).toBe(0);
+    expect(res.body.data.phone).toBe('+252611999999');
+  });
+
+  it('still lets an admin create a verified pharmacy for another owner', async () => {
+    const admin = await registerUser({ role: 'admin' });
+    const pharmacist = await registerUser({ role: 'pharmacist' });
+
+    const res = await request(app)
+      .post('/api/v1/pharmacies')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        name: 'Admin Created',
+        phone: '+252611111114',
+        licenseNumber: `LIC-${Date.now()}-admin`,
+        address: { street: '4 Main St', city: 'Hargeisa' },
+        owner: pharmacist.user._id,
+        isVerified: true,
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.owner).toBe(pharmacist.user._id);
+    expect(res.body.data.isVerified).toBe(true);
+  });
+
   it('allows admin to delete a pharmacy', async () => {
     const admin = await registerUser({ role: 'admin' });
     const pharmacist = await registerUser({ role: 'pharmacist' });

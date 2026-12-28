@@ -26,6 +26,7 @@ const updateMedicineValidator = [
   body('name').optional().trim().isLength({ min: 2, max: 150 }),
   body('description').optional({ values: 'falsy' }).trim().isLength({ max: 2000 }),
   body('category').optional().isMongoId().withMessage('Invalid category id'),
+  body('pharmacy').optional({ values: 'falsy' }).isMongoId().withMessage('Invalid pharmacy id'),
   body('manufacturer').optional({ values: 'falsy' }).trim(),
   body('images').optional().isArray(),
   body('images.*').optional().isString().trim(),

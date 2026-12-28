@@ -2,6 +2,30 @@ const Pharmacy = require('../models/Pharmacy');
 const User = require('../models/User');
 const ApiError = require('../utils/ApiError');
 const escapeRegExp = require('../utils/escapeRegExp');
+const pickFields = require('../utils/pickFields');
+
+const OWNER_FIELDS = [
+  'name',
+  'description',
+  'email',
+  'phone',
+  'licenseNumber',
+  'logo',
+  'coverImage',
+  'address',
+  'operatingHours',
+];
+const ADMIN_FIELDS = [...OWNER_FIELDS, 'owner', 'isVerified', 'isActive'];
+
+/**
+ * Admin-only fields sent by a pharmacist are dropped silently (as
+ * documented in openapi.yaml), on create as well as on update — otherwise
+ * a pharmacist could register an already "verified" pharmacy and skip the
+ * admin review. Ratings are never writable through this API.
+ */
+function writableFields(payload, actingUser) {
+  return pickFields(payload, actingUser.role === 'admin' ? ADMIN_FIELDS : OWNER_FIELDS);
+}
 
 async function create(payload, actingUser) {
   const ownerId = actingUser.role === 'admin' && payload.owner ? payload.owner : actingUser._id;
@@ -11,7 +35,10 @@ async function create(payload, actingUser) {
     throw ApiError.conflict('This account already manages a pharmacy');
   }
 
-  const pharmacy = await Pharmacy.create({ ...payload, owner: ownerId });
+  const pharmacy = await Pharmacy.create({
+    ...writableFields(payload, actingUser),
+    owner: ownerId,
+  });
 
   if (actingUser.role === 'pharmacist' && String(actingUser._id) === String(ownerId)) {
     actingUser.pharmacy = pharmacy._id;
@@ -54,12 +81,7 @@ async function update(id, payload, actingUser) {
   const pharmacy = await getById(id);
   assertCanManage(pharmacy, actingUser);
 
-  if (actingUser.role !== 'admin') {
-    delete payload.isVerified;
-    delete payload.isActive;
-  }
-
-  Object.assign(pharmacy, payload);
+  Object.assign(pharmacy, writableFields(payload, actingUser));
   await pharmacy.save();
   return pharmacy;
 }

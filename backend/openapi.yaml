@@ -465,7 +465,7 @@ paths:
     post:
       tags: [Pharmacies]
       summary: Create a pharmacy (pharmacist or admin)
-      description: A pharmacist may only own one pharmacy; admins may create one on behalf of any owner via `owner`.
+      description: A pharmacist may only own one pharmacy; admins may create one on behalf of any owner via `owner`. Admin-only fields sent by a pharmacist are silently dropped, so a new pharmacy always starts unverified.
       requestBody:
         required: true
         content:
@@ -488,7 +488,7 @@ paths:
     patch:
       tags: [Pharmacies]
       summary: Update a pharmacy (owner or admin)
-      description: A non-admin owner's `isVerified`/`isActive` changes are silently dropped.
+      description: A non-admin owner's `isVerified`/`isActive`/`owner` changes are silently dropped.
       parameters: [{ $ref: '#/components/parameters/IdPath' }]
       requestBody:
         content:
@@ -572,6 +572,7 @@ paths:
     patch:
       tags: [Medicines]
       summary: Update a medicine (owning pharmacist or admin)
+      description: Only an admin can move a medicine to another `pharmacy`; the field is ignored for a pharmacist.
       parameters: [{ $ref: '#/components/parameters/IdPath' }]
       requestBody:
         content:
@@ -1382,7 +1383,7 @@ components:
         name: { type: string, minLength: 2, maxLength: 150 }
         description: { type: string, maxLength: 2000 }
         category: { type: string }
-        pharmacy: { type: string, description: Required when creating as admin. }
+        pharmacy: { type: string, description: Required when creating as admin; ignored for pharmacists. }
         manufacturer: { type: string }
         images: { type: array, items: { type: string } }
         unit: { type: string, example: 20 Tablets }
